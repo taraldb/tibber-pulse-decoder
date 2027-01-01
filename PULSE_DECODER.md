@@ -2,14 +2,13 @@
 
 Decodes the **raw HAN feed** the Tibber Pulse publishes on `puls/publish` and republishes
 it as clean JSON on `tibber/pulse/<meter_id>/state`, plus Home Assistant MQTT discovery so
-the meter appears as a device automatically. Runs two ways from the same `pulse_decoder.py`:
+the meter appears as a device automatically. The same `pulse_decoder.py` ships three ways:
 
-- **Unraid** (my setup): plain Docker container next to Mosquitto, deployed by `scripts/deploy.sh`.
-- **Home Assistant OS**: as an HA **app** (formerly "add-on"), installed from this GitHub repo.
-  See [HA app](#ha-app-home-assistant-os) below and `tibber_pulse_decoder/DOCS.md`.
+- **Docker image**: `ghcr.io/taraldb/tibber-pulse-decoder` (amd64 + arm64).
+- **HACS integration**: `custom_components/tibber_pulse_decoder/`, runs inside Home Assistant.
+- **Home Assistant app** (formerly "add-on"), for HA OS. See [HA app](#ha-app-home-assistant-os).
 
-This is the single source of truth for the service. It replaced the retired OSS.no cloud
-integration (now under `archive/oss-integration/`).
+Run only **one** of them at a time: they publish to the same topics.
 
 ---
 
@@ -19,11 +18,11 @@ integration (now under `archive/oss-integration/`).
 Tibber Pulse ──MQTT──> mosquitto (:1883)  topic: puls/publish
                                    │
                                    ▼
-                        tibber-pulse-decoder container
+                        tibber-pulse-decoder
                         ├─ ignores {"status":{...}} health JSON
                         ├─ parses the protobuf-ish envelope: per-telegram
                         │    (uptime-ms timestamp, HAN tag, 0x7E-delimited HDLC frame)
-                        │    — falls back to a bare 0x7E scan if the shape changes
+                        │    — bare HDLC frames (batching off) are cut by header length
                         ├─ decodes each frame with han.autodecoder.AutoDecoder (amshan==2.1.1)
                         │    (per-frame fresh HdlcFrameReader)
                         ├─ integrates each telegram's active_power_import into per-hour
@@ -84,91 +83,45 @@ over the boundary) the integrated value stands with its flag.
 automate on it. It self-clears at `:00`; use `energy_last_hour_kwh` (now meter-sourced)
 for that hour instead.
 
-Meter (mine): 3-phase Aidon, type `6534`. Id is in `.env` (`METER_ID_DEFAULT`).
-
 ---
 
 ## Repo layout
 
 | path | purpose |
 |---|---|
-| `tibber_pulse_decoder/pulse_decoder.py` | **the service** (single source for both deploy targets) |
+| `tibber_pulse_decoder/pulse_decoder.py` | **the decoder** (single source for all packages) |
 | `tibber_pulse_decoder/requirements.txt` | runtime deps |
 | `tibber_pulse_decoder/{config.yaml,Dockerfile,run.sh,DOCS.md,translations/}` | HA app packaging |
 | `repository.yaml` | makes the repo an HA app repository |
-| `Dockerfile` | Unraid image (python:3.12-slim, copies from `tibber_pulse_decoder/`) |
-| `scripts/deploy.sh` | one-command redeploy to the Unraid host |
-| `.env` (git-ignored) / `.env.example` | Unraid broker host/credentials + meter id |
-| `docker-compose.yml` | reference config **only**. The host has no `docker compose`, so `deploy.sh` uses plain `docker run`. Keep the two in sync. |
-| `mqtt.log` (git-ignored) | original raw capture used to reverse-engineer the format |
-| `archive/oss-integration/` (git-ignored) | retired OSS.no cloud bridge + its docs/secrets. Not used. Safe to delete. |
+| `custom_components/tibber_pulse_decoder/` | HACS integration; its `pulse_decoder.py` is a symlink to the one above |
+| `hacs.json` | HACS metadata (installs the release zip, where the symlink is a real file) |
+| `Dockerfile` | the public Docker image |
+| `docker-compose.yml`, `.env.example` | example Docker setup |
+| `.github/workflows/` | tests; image + HACS zip + release on a version tag |
 
 ---
 
-## Deployed state
+## Releasing
 
-| | |
-|---|---|
-| Host | `root@10.1.1.200` (Unraid), SSH as root works |
-| App dir | `/mnt/user/appdata/tibber-pulse-decoder/` |
-| Image | `tibber-pulse-decoder:latest` (built on the host) |
-| Container | `tibber-pulse-decoder` |
-| Network | `--network host` |
-| Restart | `--restart unless-stopped` (survives crashes, daemon restarts, host reboots; stays down only after a manual `docker stop`) |
-| Watchtower | disabled via `com.centurylinklabs.watchtower.enable=false` label (image is local, no registry) |
-| Not in the Unraid Docker UI | created outside the template system; use `docker`/Dozzle to manage |
+1. Set the same version in `tibber_pulse_decoder/config.yaml` and
+   `custom_components/tibber_pulse_decoder/manifest.json`, and add it to
+   `tibber_pulse_decoder/CHANGELOG.md`.
+2. Tag and push: `git tag v1.2.3 && git push origin v1.2.3`.
 
-Broker host/credentials + `METER_ID_DEFAULT` come from `.env`. `deploy.sh` rsyncs it to
-`$APPDIR/.env` (mode 600) and passes it with `--env-file`. rsync keeps the bytes intact, so
-the non-ASCII password survives; inline over `ssh -e` it gets mangled. All other settings
-are passed explicitly (see `deploy.sh` / the table below).
-
----
-
-## Redeploy
-
-After changing `pulse_decoder.py` (or the Dockerfile / requirements), from the repo root:
-
-```bash
-./scripts/deploy.sh
-```
-
-It rsyncs the build inputs + `.env` to the host, rebuilds the image there, recreates the container
-with the canonical flags, and prints status + recent logs. Idempotent.
-
-Override target if needed: `HOST=root@1.2.3.4 APPDIR=/some/path ./scripts/deploy.sh`
-
-### Manual redeploy (if `deploy.sh` can't run)
-
-```bash
-rsync -a Dockerfile .env root@10.1.1.200:/mnt/user/appdata/tibber-pulse-decoder/
-rsync -a tibber_pulse_decoder/pulse_decoder.py tibber_pulse_decoder/requirements.txt \
-  root@10.1.1.200:/mnt/user/appdata/tibber-pulse-decoder/tibber_pulse_decoder/
-
-ssh root@10.1.1.200
-cd /mnt/user/appdata/tibber-pulse-decoder
-docker build -t tibber-pulse-decoder:latest .
-docker rm -f tibber-pulse-decoder
-docker run -d --name tibber-pulse-decoder \
-  --restart unless-stopped --network host \
-  --label com.centurylinklabs.watchtower.enable=false \
-  --env-file /mnt/user/appdata/tibber-pulse-decoder/.env \
-  -e PULSE_TOPIC=puls/publish -e PULSE_CMD_TOPIC=puls/subscribe -e BATCHING_AUTO_DISABLE=true \
-  -e OUT_PREFIX=tibber/pulse \
-  -e HASS_DISCOVERY_ENABLED=true -e HASS_DISCOVERY_PREFIX=homeassistant \
-  -e ENERGY_INTEGRATION_ENABLED=true -e ENERGY_TZ=Europe/Oslo \
-  -e ENERGY_GAP_OK_SEC=15 -e ENERGY_GAP_ESTIMATE_SEC=45 -e ENERGY_RESUME_FROM_MQTT=true \
-  -e LOG_LEVEL=INFO \
-  tibber-pulse-decoder:latest
-```
+The release workflow runs the tests, pushes the image to GHCR (`1.2.3` and `latest`) and
+creates a GitHub release with `tibber_pulse_decoder.zip` for HACS. App users get the update
+once the commit is on `main`.
 
 ---
 
 ## Configuration reference (env vars)
 
+For Docker. The HACS integration asks for the topics in its setup form and uses Home
+Assistant's own broker connection and time zone.
+
 | var | default | note |
 |---|---|---|
-| `LOCAL_HOST` | `localhost` | Mosquitto host (Unraid: `.env`; HA app: from the Mosquitto app) |
+| `LOCAL_HOST` | `localhost` | Broker host (HA app: from the Mosquitto app) |
 | `LOCAL_PORT` | `1883` | |
 | `LOCAL_USERNAME` / `LOCAL_PASSWORD` | empty | empty username = anonymous |
 | `MQTT_CLIENT_ID` | `tibber-pulse-decoder` | must be unique per broker. Change it for a second instance (e.g. local dev), or it kicks the other one off |
@@ -198,7 +151,7 @@ docker run -d --name tibber-pulse-decoder \
 | `homeassistant/{sensor,binary_sensor}/tibber_pulse_<meter_id>/<key>/config` | HA discovery, 21 entities | yes |
 
 The decoder also subscribes briefly to `tibber/pulse/+/state` on boot to read back its own
-retained snapshot (integrator resume), then unsubscribes.
+retained snapshot (integrator resume, and the hourly-only meter fields), then unsubscribes.
 
 Decoded JSON fields (`han.obis_map` names): `meter_id`, `meter_type`, `meter_manufacturer`,
 `list_ver_id`, `active_power_import` / `active_power_export` (W), `reactive_power_import` /
@@ -255,7 +208,7 @@ mosquitto_pub -h "$LOCAL_HOST" -u "$LOCAL_USERNAME" -P "$LOCAL_PASSWORD" -r -n \
 
 ```bash
 set -a; . ./.env; set +a     # broker creds for the commands below
-ssh root@10.1.1.200 'docker logs -f --tail 50 tibber-pulse-decoder'
+docker logs -f --tail 50 tibber-pulse-decoder
 mosquitto_sub -h "$LOCAL_HOST" -u "$LOCAL_USERNAME" -P "$LOCAL_PASSWORD" -t 'tibber/pulse/#' -v
 mosquitto_sub -h "$LOCAL_HOST" -u "$LOCAL_USERNAME" -P "$LOCAL_PASSWORD" -t 'puls/publish' -C 3 | xxd | head   # raw feed
 ```
@@ -264,7 +217,7 @@ mosquitto_sub -h "$LOCAL_HOST" -u "$LOCAL_USERNAME" -P "$LOCAL_PASSWORD" -t 'pul
   the LWT fires on ungraceful disconnect.
 - **No `state` updates but raw `puls/publish` is flowing** — run with `LOG_LEVEL=DEBUG`;
   look for "no decodable frames". If the Pulse firmware changed its framing, revisit
-  `extract_hdlc_frames` (ported from asbjornhansen/amshan-homeassistant `metercon.py`).
+  `extract_hdlc_frames`.
 - **Energy fields never appear** — the *cumulative registers* (`active_power_import_total`
   etc.) only come in the top-of-hour frame; wait past `:00`. `energy_hour_kwh` is derived
   locally and should appear on the first decode that carries `active_power_import`.
@@ -292,23 +245,16 @@ MQTT_CLIENT_ID=pulse-dev OUT_PREFIX=test/pulse HASS_DISCOVERY_ENABLED=false BATC
   LOG_LEVEL=DEBUG .venv/bin/python tibber_pulse_decoder/pulse_decoder.py
 ```
 
-Connects to the same broker; publishes to the same retained topics as production (there is
-one meter, so this is generally safe — it just overwrites the same retained values).
+Connects to your broker but publishes under `test/pulse`. Run the tests with
+`pip install -r requirements-dev.txt && pytest`.
 
 ---
 
 ## Uninstall
 
-```bash
-set -a; . ./.env; set +a
-ssh root@10.1.1.200 '
-  docker rm -f tibber-pulse-decoder
-  docker rmi tibber-pulse-decoder:latest
-  rm -rf /mnt/user/appdata/tibber-pulse-decoder
-'
-mosquitto_pub -h "$LOCAL_HOST" -u "$LOCAL_USERNAME" -P "$LOCAL_PASSWORD" -r -n -t tibber/pulse/status
-# + clear the HA discovery configs (see Home Assistant section)
-```
+Remove the container, integration or app. Then clear the retained topics:
+`mosquitto_pub … -r -n -t tibber/pulse/status`, the same for `tibber/pulse/<meter_id>/state`,
+and the discovery configs (see the Home Assistant section).
 
 ---
 
@@ -318,7 +264,7 @@ HA OS has no user-facing Docker, so the decoder ships as an **app** (formerly "a
 The repo itself is an app repository (`repository.yaml` + the `tibber_pulse_decoder/`
 folder). The Supervisor builds the image **on the user's box** from
 `tibber_pulse_decoder/Dockerfile` (`ghcr.io/home-assistant/base-python`, multi-arch
-aarch64/amd64). No registry or CI is involved.
+aarch64/amd64). 
 
 - **Broker**: `services: mqtt:want`. `run.sh` reads host/port/user/password from the
   Mosquitto broker app through `bashio::services mqtt`. The `mqtt_*` options override it for
@@ -327,8 +273,7 @@ aarch64/amd64). No registry or CI is involved.
   Gap thresholds, discovery prefix and resume keep the script defaults.
 - **User setup** (Mosquitto, a broker login for the Pulse, pointing the Pulse Bridge at it,
   installing): see `tibber_pulse_decoder/DOCS.md`, shown in the app's Documentation tab.
-- **Releasing an update**: change code → bump `version` in `tibber_pulse_decoder/config.yaml` +
-  `CHANGELOG.md` → push. Users get an Update button (Supervisor polls repos; they can
+- **Updates**: see [Releasing](#releasing). Users get an Update button (Supervisor polls repos; they can
   force it with ⋮ → Check for updates).
 - Built per the 2026 app conventions: explicit `FROM` in the Dockerfile, no `build.yaml`
   (removed in Supervisor 2026.04), and `init: false` for the s6-overlay v3 base image.
@@ -339,6 +284,4 @@ aarch64/amd64). No registry or CI is involved.
 
 - `amshan==2.1.1` (PyPI) — DLMS/COSEM + Aidon/Kaifa/Kamstrup decoding. **Imports as `han`.**
   Only dep is `construct`.
-- HDLC framing approach ported from `asbjornhansen/amshan-homeassistant`
-  (`fix/batched-hdlc-frames` branch), `custom_components/amshan/metercon.py`.
 - `toreamun/amshan` repo root `main_mqtt.py` — the serial-input template this service mirrors.

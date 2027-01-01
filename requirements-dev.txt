@@ -1,0 +1,2 @@
+-r tibber_pulse_decoder/requirements.txt
+pytest-homeassistant-custom-component

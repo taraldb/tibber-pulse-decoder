@@ -1,4 +1,4 @@
-# Runtime deps for pulse_decoder.py (HA app + Unraid image)
+# Runtime deps for pulse_decoder.py (HA app + Docker image)
 paho-mqtt>=2,<3
 amshan==2.1.1   # DLMS/COSEM + Aidon/Kaifa/Kamstrup decoding; imported as `han`
 construct       # pulled in by amshan, pinned here for reproducible builds

@@ -1,6 +1,6 @@
 # https://developers.home-assistant.io/docs/apps/configuration
 name: Tibber Pulse HAN decoder
-version: "1.0.0"
+version: "1.1.0"
 slug: tibber_pulse_decoder
 description: Decodes the Tibber Pulse raw HAN MQTT feed into Home Assistant sensors
 url: "https://github.com/taraldb/tibber-pulse-decoder"

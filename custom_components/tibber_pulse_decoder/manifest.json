@@ -1,0 +1,14 @@
+{
+  "domain": "tibber_pulse_decoder",
+  "name": "Tibber Pulse HAN decoder",
+  "codeowners": ["@taraldb"],
+  "config_flow": true,
+  "dependencies": ["mqtt"],
+  "documentation": "https://github.com/taraldb/tibber-pulse-decoder",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/taraldb/tibber-pulse-decoder/issues",
+  "requirements": ["amshan==2.1.1"],
+  "single_config_entry": true,
+  "version": "1.1.0"
+}

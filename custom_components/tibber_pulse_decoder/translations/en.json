@@ -1,0 +1,43 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Tibber Pulse HAN decoder",
+        "description": "The defaults match a standard Pulse setup. Stop any Docker container or app running the same decoder first.",
+        "data": {
+          "pulse_topic": "Pulse topic",
+          "pulse_cmd_topic": "Pulse command topic",
+          "out_prefix": "Output topic prefix",
+          "discovery_prefix": "MQTT discovery prefix",
+          "batching_auto_disable": "Turn off Pulse batching automatically"
+        },
+        "data_description": {
+          "pulse_topic": "Topic the Tibber Pulse publishes its raw HAN feed to.",
+          "pulse_cmd_topic": "Topic the Pulse listens on for commands.",
+          "out_prefix": "Decoded JSON is published below this prefix."
+        }
+      },
+      "reconfigure": {
+        "title": "Tibber Pulse HAN decoder",
+        "data": {
+          "pulse_topic": "Pulse topic",
+          "pulse_cmd_topic": "Pulse command topic",
+          "out_prefix": "Output topic prefix",
+          "discovery_prefix": "MQTT discovery prefix",
+          "batching_auto_disable": "Turn off Pulse batching automatically"
+        },
+        "data_description": {
+          "pulse_topic": "Topic the Tibber Pulse publishes its raw HAN feed to.",
+          "pulse_cmd_topic": "Topic the Pulse listens on for commands.",
+          "out_prefix": "Decoded JSON is published below this prefix."
+        }
+      }
+    },
+    "error": {
+      "invalid_topic": "Not a valid MQTT topic"
+    },
+    "abort": {
+      "reconfigure_successful": "Settings saved"
+    }
+  }
+}

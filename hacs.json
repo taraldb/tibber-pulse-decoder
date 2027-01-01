@@ -1,0 +1,7 @@
+{
+  "name": "Tibber Pulse HAN decoder",
+  "homeassistant": "2024.12.0",
+  "zip_release": true,
+  "filename": "tibber_pulse_decoder.zip",
+  "hide_default_branch": true
+}

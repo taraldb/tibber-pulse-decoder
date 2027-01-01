@@ -12,8 +12,8 @@ arrive there:
 
 The binary payload is a protobuf-ish envelope: an outer stream counter followed by one
 record per telegram, each carrying a device-uptime timestamp (ms), a ``HAN`` tag and the
-raw ``0x7E``-delimited HDLC frame. We parse that envelope (falling back to a bare
-``0x7E`` scan if the shape ever changes), decode each frame with
+raw ``0x7E``-delimited HDLC frame. We parse that envelope (falling back to a scan for
+bare HDLC frames, which is what the Pulse sends when batching is off), decode each frame with
 :class:`han.autodecoder.AutoDecoder` (``pip install amshan==2.1.1`` -- imported as
 ``han``), feed each telegram's active power into the hourly energy integrator at its own
 timestamp, merge all results into a running snapshot (so the hourly-only energy fields
@@ -41,7 +41,7 @@ import paho.mqtt.client as mqtt
 from han.autodecoder import AutoDecoder
 from han.hdlc import HdlcFrameReader
 
-# --- configuration (env; broker settings come from .env on Unraid, run.sh in the HA app) --
+# --- configuration (env; the HACS integration calls configure() instead) --
 LOCAL_HOST = os.environ.get("LOCAL_HOST", "localhost")
 LOCAL_PORT = int(os.environ.get("LOCAL_PORT", "1883"))
 LOCAL_USERNAME = os.environ.get("LOCAL_USERNAME", "")
@@ -75,11 +75,7 @@ ENERGY_GAP_ESTIMATE_SEC = float(os.environ.get("ENERGY_GAP_ESTIMATE_SEC", "45"))
 ENERGY_RESUME_FROM_MQTT = os.environ.get("ENERGY_RESUME_FROM_MQTT", "true").lower() == "true"
 _tz = ZoneInfo(ENERGY_TZ)
 
-logging.basicConfig(
-    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(message)s",
-)
-log = logging.getLogger("pulse_decoder")
+log = logging.getLogger("pulse_decoder" if __name__ == "__main__" else __name__)
 # han.hdlc logs a warning for every short/garbage frame; the Pulse preambles trip it
 # constantly, so keep that decoder quiet.
 logging.getLogger("han").setLevel(logging.ERROR)
@@ -115,6 +111,13 @@ SENSORS: dict[str, dict[str, Any]] = {
     "last_decoded": {"name": "Last Decoded", "field": "decoded_at", "unit": None, "device_class": "timestamp", "state_class": None},
 }
 
+# only in the top-of-hour frame; restored from the retained state after a restart
+HOURLY_FIELDS = (
+    "active_power_import_total", "active_power_export_total",
+    "reactive_power_import_total", "reactive_power_export_total",
+    "meter_datetime",
+)
+
 # --- runtime state ----------------------------------------------------------------
 _decoder = AutoDecoder()
 _last_state: dict[str, Any] = {}
@@ -135,26 +138,64 @@ _energy: dict[str, Any] = {
     "last_hour_meter_wh": None,       # last completed hour from the register delta, when known
     "last_hour_error_wh": None,       # integrated - meter, last completed hour
 }
+_ENERGY_INITIAL = dict(_energy)
 _resumed: bool = False               # have we consumed the retained state snapshot yet?
 _resume_deadline: float = 0.0        # time.monotonic() until which we defer integrating
 
 
-def extract_hdlc_frames(payload: bytes) -> list[bytes]:
-    """Return every 0x7E-delimited slice from a (possibly batched) payload.
+def _is_valid_frame(chunk: bytes) -> bool:
+    reader = HdlcFrameReader(use_octet_stuffing=False, use_abort_sequence=False)
+    return any(f.is_good_ffc and f.is_expected_length for f in reader.read(chunk))
 
-    Ported from asbjornhansen/amshan-homeassistant metercon.py: take each pair of
-    adjacent flag-sequence offsets and keep the inclusive slice if it is long enough
-    to be a plausible HDLC frame. Identical slices (the repeated short frames) are
-    de-duplicated.
+
+def configure(
+    *,
+    pulse_topic: str,
+    pulse_cmd_topic: str,
+    out_prefix: str,
+    discovery_prefix: str,
+    batching_auto_disable: bool,
+    energy_tz: str,
+) -> None:
+    """Override the env settings and reset all runtime state (embedded use, e.g. HACS)."""
+    global PULSE_TOPIC, PULSE_CMD_TOPIC, OUT_PREFIX, STATUS_TOPIC, HASS_DISCOVERY_PREFIX
+    global BATCHING_AUTO_DISABLE, ENERGY_TZ, _tz
+    global _decoder, _batching_cmd_sent_at, _resumed, _resume_deadline
+    PULSE_TOPIC, PULSE_CMD_TOPIC = pulse_topic, pulse_cmd_topic
+    OUT_PREFIX = out_prefix.rstrip("/")
+    STATUS_TOPIC = f"{OUT_PREFIX}/status"
+    HASS_DISCOVERY_PREFIX = discovery_prefix
+    BATCHING_AUTO_DISABLE = batching_auto_disable
+    ENERGY_TZ, _tz = energy_tz, ZoneInfo(energy_tz)
+    _decoder = AutoDecoder()
+    _last_state.clear()
+    _discovered.clear()
+    _energy.update(_ENERGY_INITIAL)
+    _batching_cmd_sent_at = _resume_deadline = 0.0
+    _resumed = False
+
+
+def extract_hdlc_frames(payload: bytes) -> list[bytes]:
+    """Return every valid HDLC frame (flags included) in a payload without an envelope.
+
+    The feed does not use octet stuffing, so 0x7E may also occur *inside* a frame, e.g.
+    in an energy register. Frames are therefore cut by the length in their header and
+    checked by checksum, never by looking for the next 0x7E.
     """
-    offsets = [i for i, b in enumerate(payload) if b == HdlcFrameReader.FLAG_SEQUENCE]
+    flag = HdlcFrameReader.FLAG_SEQUENCE
     frames: list[bytes] = []
-    seen: set[bytes] = set()
-    for start, end in zip(offsets, offsets[1:]):
-        chunk = payload[start : end + 1]
-        if len(chunk) >= 10 and chunk not in seen:
-            seen.add(chunk)
-            frames.append(chunk)
+    i = payload.find(flag)
+    while 0 <= i < len(payload) - 2:
+        # frame format field: 4 bits type (0xA), 1 bit segmentation, 11 bits length
+        header = int.from_bytes(payload[i + 1 : i + 3], "big")
+        end = i + 1 + (header & 0x7FF)
+        if header >> 12 == 0xA and end < len(payload) and payload[end] == flag:
+            chunk = payload[i : end + 1]
+            if _is_valid_frame(chunk):
+                frames.append(chunk)
+                i = end  # adjacent frames may share one flag
+                continue
+        i = payload.find(flag, i + 1)
     return frames
 
 
@@ -209,7 +250,7 @@ def _iter_frame_records(payload: bytes) -> Iterator[tuple[int | None, bytes]]:
     """Yield (uptime_ms, hdlc_bytes) per telegram from the Pulse's protobuf envelope.
 
     Outer shape: field 1 (VARINT) stream counter, field 2 (LEN) repeated frame record.
-    Any malformed byte stops iteration (the caller then falls back to a bare 0x7E scan).
+    Any malformed byte stops iteration (the caller then falls back to a bare HDLC scan).
     Repeated identical short frames are *not* de-duplicated -- they are real samples at
     distinct timestamps.
     """
@@ -245,7 +286,7 @@ def decode_frames(payload: bytes) -> list[tuple[int | None, dict[str, Any]]]:
     """Decode a raw MQTT payload into an ordered list of (uptime_ms, {field: value}).
 
     ``uptime_ms`` is the Pulse's per-telegram device-uptime timestamp, or ``None`` when
-    the envelope could not be parsed (bare 0x7E-scan fallback).
+    the envelope could not be parsed (bare HDLC fallback).
     """
     records: list[tuple[int | None, bytes]] = list(_iter_frame_records(payload))
     if not records:
@@ -277,15 +318,6 @@ def decode_message(payload: bytes) -> dict[str, Any]:
 
 def _jsonable(value: Any) -> Any:
     return value.isoformat() if isinstance(value, datetime) else value
-
-
-def _looks_batched(payload: bytes) -> bool:
-    """True if the payload holds more than one HDLC frame (Pulse buffered mode).
-
-    A lone HDLC frame is delimited by exactly two 0x7E flags; a buffered-mode
-    message concatenates ~4 frames and carries 8-9.
-    """
-    return payload.count(0x7E) > 2
 
 
 def _maybe_send_batching_disable(client: mqtt.Client, *, batched: bool, force: bool = False) -> None:
@@ -433,6 +465,13 @@ def _write_energy_fields() -> None:
         _last_state["energy_last_hour_error_kwh"] = round(e["last_hour_error_wh"] / 1000, 4)
 
 
+def _restore_hourly_fields(js: dict[str, Any]) -> None:
+    """Carry the once-per-hour meter fields over a restart; never overwrite fresher ones."""
+    for field in HOURLY_FIELDS:
+        if js.get(field) is not None:
+            _last_state.setdefault(field, js[field])
+
+
 def _resume_from_state(js: dict[str, Any], now: datetime) -> None:
     """Restore ``_energy`` from a retained state snapshot, if it is for the current hour."""
     e = _energy
@@ -549,7 +588,7 @@ def on_connect(client: mqtt.Client, userdata, flags, rc, properties=None) -> Non
     if rc == 0:
         client.publish(STATUS_TOPIC, "online", qos=1, retain=True)
         client.subscribe(PULSE_TOPIC, qos=0)
-        if ENERGY_INTEGRATION_ENABLED and ENERGY_RESUME_FROM_MQTT and not _resumed:
+        if ENERGY_RESUME_FROM_MQTT and not _resumed:
             _resume_deadline = time.monotonic() + 5.0
             client.subscribe(f"{OUT_PREFIX}/+/state", qos=0)
             log.info("subscribed to %s and %s/+/state (resume)", PULSE_TOPIC, OUT_PREFIX)
@@ -571,11 +610,13 @@ def on_message(client: mqtt.Client, userdata, msg: mqtt.MQTTMessage) -> None:
         if not _resumed:
             _resumed = True
             client.unsubscribe(f"{OUT_PREFIX}/+/state")
-            if ENERGY_INTEGRATION_ENABLED and ENERGY_RESUME_FROM_MQTT:
+            if ENERGY_RESUME_FROM_MQTT:
                 try:
                     js = json.loads(payload)
                     if isinstance(js, dict):
-                        _resume_from_state(js, datetime.now(timezone.utc))
+                        _restore_hourly_fields(js)
+                        if ENERGY_INTEGRATION_ENABLED:
+                            _resume_from_state(js, datetime.now(timezone.utc))
                 except (ValueError, TypeError):
                     log.warning("could not parse retained state for resume")
         return
@@ -584,10 +625,9 @@ def on_message(client: mqtt.Client, userdata, msg: mqtt.MQTTMessage) -> None:
         log.debug("status json (%d bytes), ignored", len(payload))
         return
 
-    _maybe_send_batching_disable(client, batched=_looks_batched(payload))
-
     now = datetime.now(timezone.utc)
     frames = decode_frames(payload)
+    _maybe_send_batching_disable(client, batched=len(frames) > 1)
     if not frames:
         log.debug("no decodable frames in %d byte payload", len(payload))
         return
@@ -628,7 +668,22 @@ def on_message(client: mqtt.Client, userdata, msg: mqtt.MQTTMessage) -> None:
     )
 
 
+def publish_final_state(client: mqtt.Client) -> None:
+    """Publish the last snapshot and go offline."""
+    meter_id = str(_last_state.get("meter_id") or METER_ID_DEFAULT)
+    if _last_state and meter_id:
+        _write_energy_fields()
+        client.publish(
+            f"{OUT_PREFIX}/{meter_id}/state", json.dumps(_last_state), qos=1, retain=True
+        )
+    client.publish(STATUS_TOPIC, "offline", qos=1, retain=True)
+
+
 def main() -> None:
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
     client = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
         client_id=MQTT_CLIENT_ID,
@@ -644,13 +699,7 @@ def main() -> None:
     def _shutdown(*_a) -> None:
         log.info("shutting down")
         try:
-            meter_id = str(_last_state.get("meter_id") or METER_ID_DEFAULT)
-            if _last_state and meter_id:
-                _write_energy_fields()
-                client.publish(
-                    f"{OUT_PREFIX}/{meter_id}/state", json.dumps(_last_state), qos=1, retain=True
-                )
-            client.publish(STATUS_TOPIC, "offline", qos=1, retain=True)
+            publish_final_state(client)
         finally:
             client.disconnect()
 
